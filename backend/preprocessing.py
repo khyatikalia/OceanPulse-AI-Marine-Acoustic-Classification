@@ -7,14 +7,22 @@
 # ---------------------------------------------------------------------------
 
 import base64
+import functools
 import io
+import math
 from typing import Union
 
-import librosa
+try:
+    import librosa
+except ImportError:
+    librosa = None  # Lightweight inference mode (no numba/librosa overhead)
+
 import matplotlib
 matplotlib.use("Agg")  # Non-interactive backend — no display required
 import matplotlib.pyplot as plt
 import numpy as np
+import soundfile as sf
+from scipy import signal
 
 from backend.config import (
     TARGET_SAMPLE_RATE,
@@ -31,6 +39,69 @@ from backend.config import (
 # Internal helper
 # ---------------------------------------------------------------------------
 
+@functools.lru_cache(maxsize=8)
+def _slaney_mel_filterbank(sr: int, n_fft: int, n_mels: int) -> np.ndarray:
+    """Exact Slaney mel filterbank matching librosa.filters.mel(..., norm='slaney')."""
+    fmin = 0.0
+    fmax = sr / 2.0
+
+    def hz_to_mel(freq: np.ndarray | float) -> np.ndarray | float:
+        f_sp = 200.0 / 3.0
+        min_log_hz = 1000.0
+        min_log_mel = (min_log_hz - 0.0) / f_sp
+        logstep = np.log(6.4) / 27.0
+        if np.ndim(freq) == 0:
+            if freq >= min_log_hz:
+                return min_log_mel + np.log(freq / min_log_hz) / logstep
+            return freq / f_sp
+        mels = freq / f_sp
+        mask = freq >= min_log_hz
+        mels[mask] = min_log_mel + np.log(freq[mask] / min_log_hz) / logstep
+        return mels
+
+    def mel_to_hz(mels: np.ndarray) -> np.ndarray:
+        f_sp = 200.0 / 3.0
+        min_log_hz = 1000.0
+        min_log_mel = (min_log_hz - 0.0) / f_sp
+        logstep = np.log(6.4) / 27.0
+        freqs = f_sp * mels
+        mask = mels >= min_log_mel
+        freqs[mask] = min_log_hz * np.exp(logstep * (mels[mask] - min_log_mel))
+        return freqs
+
+    mel_points = np.linspace(hz_to_mel(fmin), hz_to_mel(fmax), n_mels + 2)
+    hz_points = mel_to_hz(mel_points)
+    fft_freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
+
+    fdiff = np.diff(hz_points)
+    ramps = hz_points[:, None] - fft_freqs[None, :]
+
+    weights = np.zeros((n_mels, len(fft_freqs)), dtype=np.float32)
+    for i in range(n_mels):
+        lower = -ramps[i] / fdiff[i]
+        upper = ramps[i + 2] / fdiff[i + 1]
+        weights[i] = np.maximum(0.0, np.minimum(lower, upper))
+
+    enorm = 2.0 / (hz_points[2 : n_mels + 2] - hz_points[:n_mels])
+    weights *= enorm[:, None]
+    return weights
+
+
+def _load_audio(source: Union[str, io.BytesIO], sr: int, duration: float | None = None) -> tuple[np.ndarray, int]:
+    """Load audio via librosa when available, or fast soundfile + scipy fallback."""
+    if librosa is not None:
+        return librosa.load(source, sr=sr, duration=duration)
+
+    data, orig_sr = sf.read(source, dtype="float32", always_2d=True)
+    audio = data.mean(axis=1)
+    if orig_sr != sr:
+        g = math.gcd(orig_sr, sr)
+        audio = signal.resample_poly(audio, sr // g, orig_sr // g).astype(np.float32)
+    if duration is not None:
+        audio = audio[: int(duration * sr)]
+    return audio, sr
+
+
 def _compute_log_mel(audio_chunk: np.ndarray, sr: int) -> np.ndarray:
     """
     Compute a log-scaled mel-spectrogram from a fixed-length audio chunk and
@@ -43,14 +114,35 @@ def _compute_log_mel(audio_chunk: np.ndarray, sr: int) -> np.ndarray:
     Returns:
         2-D NumPy array of shape (N_MELS, SPEC_WIDTH).
     """
-    melspec = librosa.feature.melspectrogram(
-        y=audio_chunk,
-        sr=sr,
-        n_mels=N_MELS,
-        n_fft=N_FFT,
-        hop_length=HOP_LENGTH,
-    )
-    log_melspec = librosa.power_to_db(melspec, ref=np.max)
+    if librosa is not None:
+        melspec = librosa.feature.melspectrogram(
+            y=audio_chunk,
+            sr=sr,
+            n_mels=N_MELS,
+            n_fft=N_FFT,
+            hop_length=HOP_LENGTH,
+        )
+        log_melspec = librosa.power_to_db(melspec, ref=np.max)
+    else:
+        y = np.asarray(audio_chunk, dtype=np.float32)
+        pad = N_FFT // 2
+        y_padded = np.pad(y, (pad, pad), mode="constant")
+        if len(y_padded) < N_FFT:
+            y_padded = np.pad(y_padded, (0, N_FFT - len(y_padded)), mode="constant")
+
+        frames = np.lib.stride_tricks.sliding_window_view(y_padded, N_FFT)[::HOP_LENGTH]
+        window = signal.windows.hann(N_FFT, sym=False).astype(np.float32)
+        spec = np.fft.rfft(frames * window[None, :], axis=1)
+        power = (spec.real ** 2 + spec.imag ** 2).T  # (1 + N_FFT // 2, n_frames)
+
+        mel_basis = _slaney_mel_filterbank(sr, N_FFT, N_MELS)
+        melspec = mel_basis @ power
+
+        amin = 1e-10
+        ref_val = float(np.max(melspec)) if melspec.size else amin
+        log_melspec = 10.0 * np.log10(np.maximum(amin, melspec)) - 10.0 * np.log10(max(amin, ref_val))
+        if log_melspec.size:
+            log_melspec = np.maximum(log_melspec, log_melspec.max() - 80.0)
 
     # Pad or crop the time axis to exactly SPEC_WIDTH frames
     if log_melspec.shape[1] > SPEC_WIDTH:
@@ -94,7 +186,7 @@ def process_audio_file(
     samples_per_chunk = int(chunk_duration * target_sr)
 
     try:
-        audio_data, sr = librosa.load(file_path, sr=target_sr)
+        audio_data, sr = _load_audio(file_path, sr=target_sr)
     except Exception as exc:
         print(f"Skipping unreadable clip path {file_path}: {exc}")
         return X, y
@@ -134,7 +226,7 @@ def audio_bytes_to_input_tensor(
         NumPy array of shape (1, N_MELS, SPEC_WIDTH, 1) ready for
         ``model.predict()``.
     """
-    audio, sr = librosa.load(io.BytesIO(audio_bytes), sr=target_sr, duration=duration)
+    audio, sr = _load_audio(io.BytesIO(audio_bytes), sr=target_sr, duration=duration)
     log_melspec = _compute_log_mel(audio, sr)
 
     # Add channel dimension → (N_MELS, SPEC_WIDTH, 1)
@@ -175,7 +267,7 @@ def audio_bytes_to_spectrogram_png(
         Exception: Propagates librosa decode errors to the API layer.
     """
     # ── 1. Decode audio and compute the exact log-mel matrix ─────────────
-    audio, sr = librosa.load(io.BytesIO(audio_bytes), sr=target_sr, duration=duration)
+    audio, sr = _load_audio(io.BytesIO(audio_bytes), sr=target_sr, duration=duration)
     log_melspec: np.ndarray = _compute_log_mel(audio, sr)
 
     # ── 2. Render using matplotlib with a scientific colour map ──────────
