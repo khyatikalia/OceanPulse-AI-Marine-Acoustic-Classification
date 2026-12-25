@@ -3,7 +3,10 @@
 # Shared helper utilities used across multiple modules.
 # ---------------------------------------------------------------------------
 
-import tensorflow as tf
+try:
+    import tensorflow as tf
+except ImportError:
+    tf = None  # Lightweight inference mode (no TensorFlow installed)
 
 
 def configure_gpu_memory_growth() -> None:
@@ -12,6 +15,9 @@ def configure_gpu_memory_growth() -> None:
     entire VRAM on startup.  Safe to call on CPU-only machines — the loop body
     is simply skipped when no GPUs are detected.
     """
+    if tf is None:
+        return
+
     gpus = tf.config.list_physical_devices("GPU")
     if not gpus:
         return
