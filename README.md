@@ -13,6 +13,12 @@
 
 **A full-stack, production-grade AI system for real-time underwater acoustic classification — distinguishing commercial vessel noise from protected marine mammal vocalizations using a 2D-CNN trained on verified real-world hydrophone recordings, served through a FastAPI backend and visualized in a daylight-mode React dashboard.**
 
+### 🌐 Live Deployment
+- **Frontend (Vercel):** https://oceanpulse-frontend.vercel.app
+- **Backend API (Render):** https://oceanpulse-backend-s5gy.onrender.com (Health check: `/health`)
+
+> *Note: The Render backend runs on the free tier and may take ~15–20 seconds to wake up after 15 minutes of inactivity.*
+
 </div>
 
 ---
@@ -85,14 +91,29 @@ This system implements a complete **end-to-end passive sonar signal analysis pla
 ## 📁 Repository Structure
 
 ```
-Hydro-Acoustic-Passive-Sonar-Marine-Monitoring-Conservation-Console/
+OceanPulse-AI-Marine-Acoustic-Classification/
 │
-├── main.py                                    # Backend: full pipeline + FastAPI server
-├── .gitignore                                 # Excludes datasets, model weights, venv
-├── README.md                                  # This file
+├── backend/                                   # Modular FastAPI backend
+│   ├── main.py                                # App entrypoint & CORS middleware
+│   ├── api.py                                 # /health, /api/v1/analyze-hydrophone, /api/v1/spectrogram
+│   ├── config.py                              # Audio, spectrogram, and training constants
+│   ├── inference.py                           # Prediction pipeline & enriched metadata
+│   ├── model_manager.py                       # Singleton loader (TF locally, NumPy/h5py in low-RAM deploy)
+│   ├── lightweight_model.py                   # Pure NumPy/h5py 2D-CNN inference engine (512MB RAM compatible)
+│   ├── preprocessing.py                       # Log-mel spectrogram & PNG rendering (librosa or scipy/soundfile)
+│   ├── training.py                            # 2D-CNN training pipeline
+│   └── utils.py                               # Optional GPU memory configuration
+│
+├── acoustic_classifier.keras                  # Pre-trained 2D-CNN weights (~44.5 MB)
+├── main.py                                    # Standalone legacy pipeline script
+├── render.yaml                                # Render Blueprint config for backend
+├── requirements.txt                           # Full local/dev Python dependencies
+├── requirements-deploy.txt                    # Lightweight production dependencies (no TF/numba)
+├── runtime.txt                                # Python version pin (3.11.10)
 ├── Hydro_Acoustic_Automation_Notebook_v2 (1).ipynb  # Original Colab training notebook
 │
 └── frontend/                                  # React dashboard (Vite + Tailwind CSS)
+    ├── vercel.json                            # SPA routing rewrites for Vercel
     ├── index.html                             # Entry HTML with Google Fonts
     ├── package.json                           # Node dependencies
     ├── tailwind.config.js                     # Tailwind v3 config
@@ -100,7 +121,7 @@ Hydro-Acoustic-Passive-Sonar-Marine-Monitoring-Conservation-Console/
     └── src/
         ├── main.jsx                           # React root entry
         ├── index.css                          # Tailwind directives + custom utilities
-        └── App.jsx                            # Complete dashboard component (all states)
+        └── App.jsx                            # Router & dashboard pages
 ```
 
 > **Datasets and model weights are NOT committed** — they are auto-downloaded and re-generated at runtime.
@@ -287,6 +308,25 @@ curl -X POST http://localhost:8000/api/v1/analyze-hydrophone \
 
 ---
 
+### `POST /api/v1/spectrogram`
+
+Generates a Base64-encoded PNG log-mel spectrogram matching the exact CNN input tensor (`128` mel bands × `128` frames).
+
+**Request:**
+```
+Content-Type: multipart/form-data
+Body: file=<your_recording.wav>
+```
+
+**Response:**
+```json
+{
+  "spectrogram": "<base64-encoded PNG string>"
+}
+```
+
+---
+
 ### `GET /health`
 
 Returns server status.
@@ -294,6 +334,19 @@ Returns server status.
 ```json
 {"status": "ok"}
 ```
+
+---
+
+## ☁️ Cloud Deployment (Render + Vercel)
+
+### Backend (Render Free Tier)
+- Configured via [`render.yaml`](render.yaml) and [`requirements-deploy.txt`](requirements-deploy.txt).
+- When `tensorflow` and `librosa` are omitted in production, [`backend/model_manager.py`](backend/model_manager.py) automatically uses [`backend/lightweight_model.py`](backend/lightweight_model.py) (pure NumPy + `h5py`) and [`backend/preprocessing.py`](backend/preprocessing.py) uses `soundfile` + `scipy` + NumPy, keeping memory under ~150 MB (well within Render's 512 MB free tier) with ~1s inference latency.
+- Start command: `uvicorn backend.main:app --host 0.0.0.0 --port $PORT`
+
+### Frontend (Vercel)
+- Root Directory: `frontend` (uses [`frontend/vercel.json`](frontend/vercel.json) for React Router SPA rewrites).
+- Environment Variable: `VITE_API_BASE_URL=https://oceanpulse-backend-s5gy.onrender.com`
 
 ---
 
